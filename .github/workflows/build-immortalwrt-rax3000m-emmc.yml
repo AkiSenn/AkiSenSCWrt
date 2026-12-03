@@ -23,13 +23,9 @@ on:
         required: true
         default: true
         type: boolean
-  push:
-    branches:
-      - main
-    paths:
-      - 'rax3000m-emmc.config'
-      - 'diy-*.sh'
-      - '.github/workflows/*.yml'
+  # 注意：故意不加 push 触发。
+  # 否则每次修改配置/脚本都会自动多跑一次全量编译（约 2-4 小时），
+  # 白白消耗 Actions 额度。需要编译时手动 Run workflow 即可。
 
 env:
   REPO_URL: https://github.com/immortalwrt/immortalwrt
@@ -41,7 +37,8 @@ env:
 jobs:
   build:
     runs-on: ubuntu-22.04
-    timeout-minutes: 350
+    # GitHub 单个 job 硬上限是 6 小时 = 360 分钟。设满额，别再用 350 自己提前砍死。
+    timeout-minutes: 360
     name: ImmortalWrt 24.10.6 / RAX3000M-eMMC
 
     steps:
@@ -98,6 +95,19 @@ jobs:
           EOF
           cat feeds.conf.default
 
+      # ccache 目录必须先真实存在，否则 actions/cache 会报
+      # "Path(s) specified in the action for caching do(es) not exist, hence no cache is being saved"
+      # 而且保存步骤会被静默跳过（run #8 就是这样，缓存白丢）。
+      - name: 准备 ccache 目录
+        if: inputs.use_ccache
+        run: |
+          mkdir -p "${HOME}/.ccache"
+          if command -v ccache >/dev/null 2>&1; then
+            ccache -M 20G || true
+            ccache -s || true
+          fi
+          ls -ld "${HOME}/.ccache"
+
       - name: ccache 缓存
         if: inputs.use_ccache
         uses: actions/cache@v4
@@ -119,13 +129,18 @@ jobs:
           cp "${GITHUB_WORKSPACE}/${CONFIG_FILE}" .config
           cp "${GITHUB_WORKSPACE}/${DIY_P2}" diy-part2.sh
           chmod +x diy-part2.sh
-          # ccache 目录
-          sed -i 's|^CONFIG_CCACHE_DIR=.*|CONFIG_CCACHE_DIR="$HOME/.ccache"|' .config 2>/dev/null || true
-          echo 'CONFIG_CCACHE_DIR="$HOME/.ccache"' >> .config
+          # ccache 目录（用展开后的绝对路径，不要写 $HOME 字面量，
+          # 否则 OpenWrt 会把 "$HOME/.ccache" 当字面字符串，ccache 用不上）
+          sed -i '/^CONFIG_CCACHE_DIR=/d;/^CONFIG_CCACHE=/d' .config
+          {
+            echo "CONFIG_CCACHE=y"
+            echo "CONFIG_CCACHE_DIR=\"${HOME}/.ccache\""
+          } >> .config
 
-      - name: 执行 diy-part2.sh（拉取 OpenClash / EasyTier / rkp-ipid 源码 + 注入默认配置）
+      - name: 执行 diy-part2.sh（拉取 EasyTier 源码 + 注入 v2 默认配置）
         env:
           OPENCLASH_BRANCH: ${{ inputs.openclash_branch || 'master' }}
+          WIFI_PASSWORD: ${{ secrets.WIFI_PASSWORD }}
         run: |
           cd "${SOURCE_DIR}"
           bash diy-part2.sh
@@ -133,16 +148,15 @@ jobs:
       - name: 重新注册 feeds（关键：让刚克隆的第三方包进入 package 索引）
         run: |
           cd "${SOURCE_DIR}"
-          # 必须重跑一次：feeds install 会把 package/ 下的本地包也登记进索引，
-          # 否则 make defconfig 找不到 luci-app-openclash / easytier / kmod-rkp-ipid，
-          # 会把对应的 CONFIG_PACKAGE_* 直接丢掉。
           ./scripts/feeds install -a
           echo "================ 第三方包源码确认 ================"
-          for p in luci-app-openclash luci-app-easytier rkp-ipid; do
-            if [ -d "package/$p" ]; then echo "  [OK ] package/$p"; else echo "  [!! ] package/$p 缺失"; fi
+          for p in luci-app-openclash luci-app-easytier luci-theme-vantage; do
+            if [ -d "package/$p" ] || [ -d "feeds/luci/applications/$p" ]; then
+              echo "  [OK ] $p"
+            else
+              echo "  [!! ] $p 缺失"
+            fi
           done
-          echo "--- rkp-ipid 内核模块 ---"
-          grep -rl "KernelPackage/rkp-ipid" package/ 2>/dev/null || echo "  [!! ] 未找到 rkp-ipid 内核模块定义"
           echo "--- easytier 子包 ---"
           find package/luci-app-easytier -maxdepth 2 -name Makefile 2>/dev/null || true
 
@@ -156,6 +170,11 @@ jobs:
           grep -q 'CONFIG_TARGET_mediatek_filogic_DEVICE_cmcc_rax3000m=y' .config \
             && echo "  [OK ] 目标设备 cmcc_rax3000m" || { echo "  [!! ] 目标设备错误"; fail=1; }
           for s in \
+            CONFIG_PACKAGE_kmod-nf-flow \
+            CONFIG_PACKAGE_kmod-nft-offload \
+            CONFIG_PACKAGE_bridger \
+            CONFIG_PACKAGE_irqbalance \
+            CONFIG_PACKAGE_wpad-openssl \
             CONFIG_PACKAGE_luci-app-openclash \
             CONFIG_PACKAGE_kmod-tun \
             CONFIG_PACKAGE_kmod-nft-tproxy \
@@ -166,26 +185,37 @@ jobs:
             CONFIG_PACKAGE_dnsmasq-full \
             CONFIG_PACKAGE_luci-app-easytier \
             CONFIG_PACKAGE_easytier \
+            CONFIG_PACKAGE_luci-app-wol \
+            CONFIG_PACKAGE_etherwake \
+            CONFIG_PACKAGE_kmod-usb-net-rndis \
+            CONFIG_PACKAGE_kmod-usb-net-cdc-ncm \
+            CONFIG_PACKAGE_kmod-usb-net-cdc-ether \
+            CONFIG_PACKAGE_kmod-usb-net-rtl8152 \
+            CONFIG_PACKAGE_r8152-firmware \
             CONFIG_PACKAGE_luci-app-diskman \
-            CONFIG_PACKAGE_luci-app-samba4 \
+            CONFIG_PACKAGE_luci-app-hd-idle \
+            CONFIG_PACKAGE_luci-app-ksmbd \
+            CONFIG_PACKAGE_ksmbd-server \
             CONFIG_PACKAGE_luci-app-upnp \
             CONFIG_PACKAGE_luci-app-ttyd \
+            CONFIG_PACKAGE_luci-app-autoreboot \
             CONFIG_PACKAGE_luci-app-wechatpush \
-            CONFIG_PACKAGE_luci-theme-argon \
-            CONFIG_PACKAGE_kmod-rkp-ipid \
+            CONFIG_PACKAGE_luci-theme-vantage \
+            CONFIG_PACKAGE_luci-app-vantage \
             CONFIG_PACKAGE_kmod-usb-storage-uas \
             CONFIG_PACKAGE_kmod-fs-ntfs3 \
             CONFIG_PACKAGE_kmod-fs-exfat \
-            CONFIG_PACKAGE_kmod-fs-ext4 \
-            CONFIG_PACKAGE_kmod-fs-btrfs
+            CONFIG_PACKAGE_kmod-fs-ext4
           do
             check "$s"
           done
-          echo "  --- 确认没有 Docker ---"
-          if grep -qE '^CONFIG_PACKAGE_(docker|dockerd|containerd|runc|luci-app-dockerman)=y' .config; then
-            echo "  [!! ] 检测到 Docker 相关包被选中！"; fail=1
+          echo "  --- 确认排除 Docker / wrtbwmon / samba4 ---"
+          if grep -qE '^CONFIG_PACKAGE_(docker|dockerd|containerd|runc|luci-app-dockerman|wrtbwmon|luci-app-wrtbwmon|samba4-server|luci-app-samba4)=y' .config; then
+            echo "  [!! ] 检测到不应包含的包被选中："
+            grep -E '^CONFIG_PACKAGE_(docker|dockerd|containerd|runc|luci-app-dockerman|wrtbwmon|luci-app-wrtbwmon|samba4-server|luci-app-samba4)=y' .config
+            fail=1
           else
-            echo "  [OK ] 无 Docker"
+            echo "  [OK ] 无 Docker / 无 wrtbwmon / 无 samba4"
           fi
           echo "  --- 内核版本 ---"
           grep -E '^CONFIG_LINUX_' .config | head -5 || true
@@ -198,7 +228,7 @@ jobs:
           cd "${SOURCE_DIR}"
           echo "================ 第三方包 CONFIG 落盘确认 ================"
           for s in CONFIG_PACKAGE_luci-app-openclash CONFIG_PACKAGE_luci-app-easytier \
-                   CONFIG_PACKAGE_easytier CONFIG_PACKAGE_kmod-rkp-ipid; do
+                   CONFIG_PACKAGE_easytier CONFIG_PACKAGE_luci-theme-vantage CONFIG_PACKAGE_luci-app-vantage; do
             if grep -q "^${s}=y" .config; then
               echo "  [OK ] ${s} 已被保留"
             else
@@ -206,8 +236,90 @@ jobs:
               grep -rn "${s#CONFIG_PACKAGE_}" scripts/ 2>/dev/null | head -1 || true
             fi
           done
-          echo "--- .config 里可选的 rkp-ipid 相关项 ---"
-          grep -i 'rkp' .config || echo "  (无)"
+
+      # ★★ 关键防呆：确认 Rust 工具链没有被拖进来 ★★
+      # 上一轮构建失败的真因：ruby 的 YJIT 在 aarch64 上默认开启，
+      # 导致从源码编译整个 Rust + LLVM，50 分钟都编不完，把 6 小时跑满超时。
+      - name: 校验 Rust / Ruby YJIT 已关闭（防止再次超时）
+        run: |
+          cd "${SOURCE_DIR}"
+          echo "================ Rust / YJIT 状态 ================"
+          bad=0
+
+          echo "--- RUBY_ENABLE_YJIT ---"
+          if grep -qE '^CONFIG_RUBY_ENABLE_YJIT=y' .config; then
+            echo "  [!! ] CONFIG_RUBY_ENABLE_YJIT=y  —— YJIT 还开着，会编译整个 Rust，必须关掉！"
+            bad=1
+          elif grep -qE '^# CONFIG_RUBY_ENABLE_YJIT is not set|^CONFIG_RUBY_ENABLE_YJIT=n' .config; then
+            echo "  [OK ] YJIT 已关闭"
+          else
+            echo "  [?? ] .config 里没有 RUBY_ENABLE_YJIT 这一项（可能未被定义）"
+            grep -i 'yjit' .config || echo "       (grep yjit 无结果)"
+          fi
+
+          echo "--- PACKAGE_rust ---"
+          if grep -qE '^CONFIG_PACKAGE_rust=y' .config; then
+            echo "  [!! ] CONFIG_PACKAGE_rust=y —— Rust 被选中，构建会爆炸"
+            bad=1
+          else
+            echo "  [OK ] 未选中 rust 包"
+          fi
+
+          echo "--- 最终会参与构建的 rust/cargo 相关项 ---"
+          grep -iE '^CONFIG_.*(RUST|CARGO)' .config | grep -v '^#' || echo "  (无)"
+
+          echo "--- 预判：feeds/packages/lang/rust 是否会进入构建 ---"
+          if grep -qE '^(CONFIG_PACKAGE_rust|CONFIG_RUBY_ENABLE_YJIT)=y' .config; then
+            echo "  [!! ] 会被构建 —— 这次又要超时"
+            bad=1
+          else
+            echo "  [OK ] 不会构建 Rust 工具链"
+          fi
+
+          if [ "$bad" -ne 0 ]; then
+            echo "!!! Rust 未被成功排除，本次构建极可能再次 6 小时超时 !!!"
+          fi
+
+      # 诊断：列出被 kconfig 实际选中的"重型"包，方便下轮精简
+      - name: 诊断·列出重型构建依赖
+        run: |
+          cd "${SOURCE_DIR}"
+          echo "================ 重型包选中情况 ================"
+          for s in python3 python3-base python perl ruby rust cargo \
+                   samba4 ksmbd-server openssl-util \
+                   luci-app-openclash luci-app-easytier easytier \
+                   kmod-rkp-ipid dnsmasq-full luci-app-samba4 luci-app-ksmbd; do
+            v=$(grep -m1 "^CONFIG_PACKAGE_${s}=" .config 2>/dev/null | cut -d= -f2)
+            printf '  %-28s %s\n' "$s" "${v:-<未出现>}"
+          done
+          echo "--- 所有被选中的 python 相关（非注释行） ---"
+          grep -E '^CONFIG_PACKAGE_python' .config || echo "  (无 python 包被选中)"
+          echo "--- 被选中的 RUBY/YJIT ---"
+          grep -iE 'RUBY|YJIT' .config || echo "  (无)"
+          echo "--- 总选中包数 ---"
+          grep -cE '^CONFIG_PACKAGE_[A-Za-z0-9_.+-]+=y' .config
+
+      # ★★ 防呆：确认没有开启会破坏"可后续安装软件"的裁剪选项 ★★
+      # USE_MKLIBS 会在 aarch64 上触发 library reduction 失败（run #4 死因），
+      # 且两者都会破坏与未选中包的兼容性。
+      - name: 校验 USE_MKLIBS / STRIP_KERNEL_EXPORTS 已关闭
+        run: |
+          cd "${SOURCE_DIR}"
+          echo "================ 库/内核裁剪选项状态 ================"
+          bad=0
+          for s in CONFIG_USE_MKLIBS CONFIG_STRIP_KERNEL_EXPORTS; do
+            if grep -qE "^${s}=y" .config; then
+              echo "  [!! ] ${s}=y —— 必须关闭！会破坏库/内核模块兼容性，且 USE_MKLIBS 会直接导致构建失败"
+              bad=1
+            elif grep -qE "^# ${s} is not set|^${s}=n" .config; then
+              echo "  [OK ] ${s} 已关闭"
+            else
+              echo "  [OK ] ${s} 未出现（默认即关闭）"
+            fi
+          done
+          if [ "$bad" -ne 0 ]; then
+            echo "!!! 裁剪选项未关闭，本次构建可能再次失败 !!!"
+          fi
 
       - name: 下载源码包
         run: |
@@ -220,9 +332,25 @@ jobs:
         run: |
           cd "${SOURCE_DIR}"
           echo -e "$(nproc) thread compile"
-          make -j"$(nproc)" || make -j1 V=s
+          if make -j"$(nproc)"; then
+            echo "=== 并行编译成功 ==="
+          else
+            echo "=== 并行编译失败，改用 -j1 V=s 重跑以获取完整错误 ==="
+            make -j1 V=s 2>&1 | tee /tmp/build_verbose.log
+            rc=${PIPESTATUS[0]}
+            echo "=== 详细日志尾部（真正的报错在这里） ==="
+            grep -nE 'Error [0-9]|make(\[[0-9]\])?: \*\*\*|ERROR:|Library not found|Cannot install|Collected errors|check_data_file_clashes' \
+              /tmp/build_verbose.log | tail -40 || true
+            exit "$rc"
+          fi
           echo "================ 产物 ================"
           ls -lh bin/targets/mediatek/filogic/ || true
+          for rec in bin/targets/mediatek/filogic/*initramfs-recovery.itb; do
+            [ -f "$rec" ] || continue
+            sz=$(stat -c%s "$rec")
+            mb=$((sz / 1024 / 1024))
+            echo "  recovery.itb 大小: ${mb} MiB (${sz} bytes) — GPT recovery 分区上限 32 MiB"
+          done
 
       - name: 整理产物
         if: always()
@@ -254,7 +382,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: AkiSenSCWrt-RAX3000M-eMMC-${{ github.run_number }}
+          name: AkiSenSCWrt-v2-mt76-RAX3000M-eMMC-${{ github.run_number }}
           path: ${{ github.workspace }}/out/*
           if-no-files-found: warn
           retention-days: 30
